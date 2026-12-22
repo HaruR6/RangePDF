@@ -1,0 +1,3 @@
+*.cs -text
+*.bat -text
+*.ico binary
