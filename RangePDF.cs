@@ -41,6 +41,34 @@ namespace RangePDF
         public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr handle);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+        [DllImport("user32.dll")]
+        public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
+        public const int VK_ESCAPE = 0x1B;
+
+        // キーを 1 回押して離す（今いちばん手前にあるアプリに届く）
+        public static void PressKey(Keys key)
+        {
+            byte vk = (byte)((int)(key & Keys.KeyCode) & 0xFF);
+            byte scan = (byte)MapVirtualKey(vk, 0);
+            uint ext = 0;
+            switch (key & Keys.KeyCode)
+            {
+                case Keys.Left: case Keys.Right: case Keys.Up: case Keys.Down:
+                case Keys.Prior: case Keys.Next: case Keys.Home: case Keys.End:
+                case Keys.Insert: case Keys.Delete:
+                    ext = 1; break;
+            }
+            keybd_event(vk, scan, ext, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(30);
+            keybd_event(vk, scan, ext | 2, UIntPtr.Zero);
+        }
 
         public const int WM_HOTKEY = 0x0312;
         public const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_WIN = 0x8, MOD_NOREPEAT = 0x4000;
@@ -70,6 +98,13 @@ namespace RangePDF
         public string SaveFolder = "";
         public string Hotkey = "Ctrl+Shift+P";
 
+        // マクロ（PDF化 → キーを押す → 待つ、のくり返し）の設定
+        public string MacroKey = "Right";     // 押すキー
+        public double MacroInterval = 0.7;    // キーを押してから次の PDF 化までの秒数
+        public bool MacroUseCount = false;    // 回数を指定するか
+        public int MacroCount = 50;           // 指定する回数
+        public bool MacroStopSame = true;     // 画面が変わらなくなったら止めるか
+
         static string FilePath
         {
             get
@@ -94,6 +129,19 @@ namespace RangePDF
                         string val = line.Substring(i + 1).Trim();
                         if (key == "SaveFolder") s.SaveFolder = val;
                         else if (key == "Hotkey" && val.Length > 0) s.Hotkey = val;
+                        else if (key == "MacroKey" && val.Length > 0) s.MacroKey = val;
+                        else if (key == "MacroInterval")
+                        {
+                            double d;
+                            if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d >= 0.2 && d <= 10) s.MacroInterval = d;
+                        }
+                        else if (key == "MacroUseCount") s.MacroUseCount = val == "1";
+                        else if (key == "MacroCount")
+                        {
+                            int n;
+                            if (int.TryParse(val, out n) && n >= 1 && n <= 9999) s.MacroCount = n;
+                        }
+                        else if (key == "MacroStopSame") s.MacroStopSame = val == "1";
                     }
                 }
             }
@@ -106,7 +154,15 @@ namespace RangePDF
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
-                File.WriteAllLines(FilePath, new string[] { "SaveFolder=" + SaveFolder, "Hotkey=" + Hotkey }, Encoding.UTF8);
+                File.WriteAllLines(FilePath, new string[] {
+                    "SaveFolder=" + SaveFolder,
+                    "Hotkey=" + Hotkey,
+                    "MacroKey=" + MacroKey,
+                    "MacroInterval=" + MacroInterval.ToString("0.0", CultureInfo.InvariantCulture),
+                    "MacroUseCount=" + (MacroUseCount ? "1" : "0"),
+                    "MacroCount=" + MacroCount,
+                    "MacroStopSame=" + (MacroStopSame ? "1" : "0")
+                }, Encoding.UTF8);
             }
             catch { }
         }
@@ -504,6 +560,7 @@ namespace RangePDF
     {
         static readonly Color NormalColor = Color.FromArgb(0, 120, 215);
         static readonly Color FlashColor = Color.FromArgb(30, 170, 70);
+        static readonly Color MacroColor = Color.FromArgb(215, 90, 0);   // マクロ中はオレンジ
 
         readonly App app;
         readonly Rectangle inner;   // PDF にする範囲（画面上の位置）
@@ -512,9 +569,24 @@ namespace RangePDF
         readonly PdfDocument doc = new PdfDocument();
         readonly Panel bar;
         readonly Label lbl;
-        readonly Button btnPdf, btnClose;
+        readonly Button btnPdf, btnMacro, btnClose;
         readonly System.Windows.Forms.Timer flashTimer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer macroTimer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer escTimer = new System.Windows.Forms.Timer();
         string pdfPath;
+        byte[] lastPixels;          // 最後に PDF にした画面（同じ画面かどうかの判定用）
+
+        // マクロの状態
+        bool macroOn;
+        bool escRegistered;
+        bool firstStep;
+        int countdown;
+        int macroPages;
+        int sameRetries;
+        Keys macroKey = Keys.Right;
+        int macroIntervalMs = 700;
+        int macroLimit;             // 0 = 回数の指定なし
+        bool macroStopSame = true;
 
         public int PageCount { get { return doc.PageCount; } }
         public string PdfPath { get { return pdfPath; } }
@@ -531,8 +603,9 @@ namespace RangePDF
             int barH = (int)Math.Round(32 * scale);
             int wLbl = (int)Math.Round(76 * scale);
             int wPdf = (int)Math.Round(96 * scale);
+            int wMacro = (int)Math.Round(72 * scale);
             int wClose = (int)Math.Round(58 * scale);
-            int barW = wLbl + wPdf + wClose + pad * 4;
+            int barW = wLbl + wPdf + wMacro + wClose + pad * 5;
 
             Rectangle outer = inner; outer.Inflate(b, b);
             Screen scr = Screen.FromRectangle(inner);
@@ -577,18 +650,30 @@ namespace RangePDF
             lbl.Text = "0ページ";
             lbl.Bounds = new Rectangle(pad, pad, wLbl, barH - pad * 2);
 
-            btnPdf = MakeButton("PDFにする", f, new Rectangle(pad * 2 + wLbl, pad, wPdf, barH - pad * 2));
-            btnClose = MakeButton("消す", f, new Rectangle(pad * 3 + wLbl + wPdf, pad, wClose, barH - pad * 2));
-            btnPdf.Click += delegate { CapturePage(); };
+            int bx = pad * 2 + wLbl;
+            btnPdf = MakeButton("PDFにする", f, new Rectangle(bx, pad, wPdf, barH - pad * 2));
+            bx += wPdf + pad;
+            btnMacro = MakeButton("マクロ", f, new Rectangle(bx, pad, wMacro, barH - pad * 2));
+            bx += wMacro + pad;
+            btnClose = MakeButton("消す", f, new Rectangle(bx, pad, wClose, barH - pad * 2));
+            btnPdf.Click += delegate { CaptureOnce(); };
+            btnMacro.Click += delegate { MacroButton(); };
             btnClose.Click += delegate { Close(); };
 
             bar.Controls.Add(lbl);
             bar.Controls.Add(btnPdf);
+            bar.Controls.Add(btnMacro);
             bar.Controls.Add(btnClose);
             Controls.Add(bar);
 
-            flashTimer.Interval = 350;
-            flashTimer.Tick += delegate { flashTimer.Stop(); SetColor(NormalColor); };
+            flashTimer.Interval = 250;
+            flashTimer.Tick += delegate { flashTimer.Stop(); SetColor(macroOn ? MacroColor : NormalColor); };
+            macroTimer.Tick += delegate { MacroTick(); };
+            escTimer.Interval = 40;
+            escTimer.Tick += delegate
+            {
+                if (macroOn && (Native.GetAsyncKeyState(Native.VK_ESCAPE) & 0x8000) != 0) StopMacro("Esc が押されました。");
+            };
         }
 
         static Button MakeButton(string text, Font f, Rectangle r)
@@ -619,6 +704,17 @@ namespace RangePDF
             }
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            // マクロ中だけ登録している Esc キー
+            if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == 2)
+            {
+                StopMacro("Esc が押されました。");
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
         void SetColor(Color c)
         {
             BackColor = c;
@@ -626,18 +722,26 @@ namespace RangePDF
             Invalidate();
         }
 
-        void CapturePage()
+        void Flash()
         {
-            string folder = app.GetSaveFolder();
-            if (folder == null) return;
+            SetColor(FlashColor); // 保存できた合図に、枠を一瞬だけ緑にする
+            flashTimer.Stop();
+            flashTimer.Start();
+        }
 
+        // ---- 画面の取りこみと保存 ----
+
+        // 枠の中の今の画面を画像にする
+        Bitmap Grab()
+        {
+            bool toastClosed = Toast.CloseIfOverlapping(inner);
             Bitmap bmp = new Bitmap(inner.Width, inner.Height, PixelFormat.Format24bppRgb);
             try
             {
-                if (barInside)
+                // ボタンやお知らせが範囲の中にあるときだけ、写り込まないよう一瞬かくす
+                if (barInside) Visible = false;
+                if (barInside || toastClosed)
                 {
-                    // ボタンが範囲の中にあるときだけ、写り込まないよう一瞬かくす
-                    Visible = false;
                     Application.DoEvents();
                     System.Threading.Thread.Sleep(220);
                 }
@@ -650,36 +754,53 @@ namespace RangePDF
                 {
                     if (barInside) Visible = true;
                 }
+                return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
+        }
 
-                if (pdfPath == null) pdfPath = NewPdfPath(folder);
-                doc.AddPage(bmp, dpi);
-                try
-                {
-                    doc.Save(pdfPath);
-                }
-                catch (Exception ex)
-                {
-                    doc.RemoveLastPage();
-                    if (doc.PageCount == 0) pdfPath = null;
-                    MessageBox.Show("PDF を保存できませんでした。\n\nこの PDF を他のアプリで開いている場合は、閉じてからもう一度押してください。\n\n" + ex.Message,
-                        "範囲PDF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
+        // 画像を PDF の最後のページとして足し、ファイルに保存する
+        bool AddPage(Bitmap bmp, byte[] pixels)
+        {
+            string folder = app.GetSaveFolder();
+            if (folder == null) return false;
+            if (pdfPath == null) pdfPath = NewPdfPath(folder);
+            doc.AddPage(bmp, dpi);
+            try
+            {
+                doc.Save(pdfPath);
+            }
+            catch (Exception ex)
+            {
+                doc.RemoveLastPage();
+                if (doc.PageCount == 0) pdfPath = null;
+                StopMacro(null);
+                MessageBox.Show("PDF を保存できませんでした。\n\nこの PDF を他のアプリで開いている場合は、閉じてからもう一度押してください。\n\n" + ex.Message,
+                    "範囲PDF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            lastPixels = pixels;
+            lbl.Text = doc.PageCount + "ページ";
+            Flash();
+            return true;
+        }
+
+        void CaptureOnce()
+        {
+            if (macroOn) return;
+            try
+            {
+                using (Bitmap bmp = Grab())
+                    AddPage(bmp, Pixels(bmp));
             }
             catch (Exception ex)
             {
                 MessageBox.Show("画面を取りこめませんでした。\n\n" + ex.Message, "範囲PDF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
             }
-            finally
-            {
-                bmp.Dispose();
-            }
-
-            lbl.Text = doc.PageCount + "ページ";
-            SetColor(FlashColor); // 保存できた合図に、枠を一瞬だけ緑にする
-            flashTimer.Stop();
-            flashTimer.Start();
         }
 
         static string NewPdfPath(string folder)
@@ -691,10 +812,395 @@ namespace RangePDF
             return path;
         }
 
+        // 画像の色の並びを取り出す（同じ画面かどうかを比べるため）
+        public static byte[] Pixels(Bitmap bmp)
+        {
+            int w = bmp.Width, h = bmp.Height, rowLen = w * 3;
+            byte[] data = new byte[rowLen * h];
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                long scan0 = bd.Scan0.ToInt64();
+                for (int y = 0; y < h; y++)
+                    Marshal.Copy(new IntPtr(scan0 + (long)y * bd.Stride), data, y * rowLen, rowLen);
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+            return data;
+        }
+
+        // 2 つの画面が「同じ」かどうか。文字カーソルの点滅くらいの小さな差は同じとみなす
+        public static bool SameImage(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int limit = Math.Max(50, (a.Length / 3) / 20000);
+            int diff = 0;
+            for (int i = 0; i + 2 < a.Length; i += 3)
+            {
+                int d0 = a[i] - b[i], d1 = a[i + 1] - b[i + 1], d2 = a[i + 2] - b[i + 2];
+                if (d0 > 12 || d0 < -12 || d1 > 12 || d1 < -12 || d2 > 12 || d2 < -12)
+                {
+                    diff++;
+                    if (diff > limit) return false;
+                }
+            }
+            return true;
+        }
+
+        // ---- マクロ（PDF化 → キーを押す → 待つ、のくり返し） ----
+
+        void MacroButton()
+        {
+            if (macroOn)
+            {
+                StopMacro("「止める」が押されました。");
+                return;
+            }
+
+            // 設定画面を出す前に、いま操作しているアプリを覚えておく（あとでそこへ戻すため）
+            IntPtr target = Native.GetForegroundWindow();
+            Settings st = app.Settings;
+            DialogResult dr;
+            bool start;
+            using (MacroDialog d = new MacroDialog(st, dpi, Screen.FromRectangle(inner)))
+            {
+                dr = d.ShowDialog();
+                start = d.StartRequested;
+            }
+            if (target != IntPtr.Zero && target != Handle) Native.SetForegroundWindow(target);
+            if (dr != DialogResult.OK) return;
+            st.Save();
+            if (!start) return; // 「保存して閉じる」のときは、設定を覚えるだけ
+
+            try { macroKey = (Keys)Enum.Parse(typeof(Keys), st.MacroKey, true); }
+            catch { macroKey = Keys.Right; }
+            macroIntervalMs = Math.Max(200, (int)Math.Round(st.MacroInterval * 1000));
+            macroLimit = st.MacroUseCount ? st.MacroCount : 0;
+            macroStopSame = st.MacroStopSame;
+
+            macroOn = true;
+            firstStep = true;
+            macroPages = 0;
+            sameRetries = 0;
+            countdown = 3;
+            btnPdf.Enabled = false;
+            btnMacro.Text = "止める";
+            lbl.Text = "開始 " + countdown;
+            flashTimer.Stop();
+            SetColor(MacroColor);
+
+            // マクロ中は Esc を「止める」専用にする（下のアプリには Esc が届かない）
+            try { escRegistered = Native.RegisterHotKey(Handle, 2, Native.MOD_NOREPEAT, (uint)Native.VK_ESCAPE); }
+            catch { escRegistered = false; }
+            escTimer.Start();
+            macroTimer.Interval = 1000;
+            macroTimer.Start();
+        }
+
+        void MacroTick()
+        {
+            macroTimer.Stop();
+            if (!macroOn) return;
+
+            if (countdown > 0)
+            {
+                countdown--;
+                if (countdown > 0)
+                {
+                    lbl.Text = "開始 " + countdown;
+                    macroTimer.Interval = 1000;
+                    macroTimer.Start();
+                    return;
+                }
+                lbl.Text = doc.PageCount + "ページ";
+            }
+
+            try
+            {
+                using (Bitmap bmp = Grab())
+                {
+                    if (!macroOn) return; // 取りこみの間に止められた
+                    byte[] px = Pixels(bmp);
+                    bool same = SameImage(px, lastPixels);
+
+                    if (same && firstStep)
+                    {
+                        // 始める前に手で PDF にした画面と同じなら、二重に入れずに次へ進む
+                    }
+                    else if (same && macroStopSame)
+                    {
+                        // 表示が遅いだけかもしれないので、少し待って 2 回まで見直す
+                        sameRetries++;
+                        if (sameRetries > 2)
+                        {
+                            StopMacro("キーを押しても画面が変わらなくなったので、最後まで来たと判断しました。");
+                            return;
+                        }
+                        macroTimer.Interval = macroIntervalMs;
+                        macroTimer.Start();
+                        return;
+                    }
+                    else
+                    {
+                        if (!AddPage(bmp, px)) { StopMacro(null); return; }
+                        macroPages++;
+                        if (macroLimit > 0 && macroPages >= macroLimit)
+                        {
+                            StopMacro("指定した " + macroLimit + " 回に達しました。");
+                            return;
+                        }
+                    }
+                    firstStep = false;
+                    sameRetries = 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                StopMacro(null);
+                MessageBox.Show("画面を取りこめなかったので、マクロを止めました。\n\n" + ex.Message, "範囲PDF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!macroOn) return;
+            Native.PressKey(macroKey);
+            macroTimer.Interval = macroIntervalMs;
+            macroTimer.Start();
+        }
+
+        void StopMacro(string reason)
+        {
+            if (!macroOn) return;
+            macroOn = false;
+            macroTimer.Stop();
+            escTimer.Stop();
+            if (escRegistered)
+            {
+                try { Native.UnregisterHotKey(Handle, 2); } catch { }
+                escRegistered = false;
+            }
+            btnPdf.Enabled = true;
+            btnMacro.Text = "マクロ";
+            lbl.Text = doc.PageCount + "ページ";
+            flashTimer.Stop();
+            SetColor(NormalColor);
+            if (reason != null)
+                Toast.Popup("マクロを止めました", reason + "\n今の PDF は " + doc.PageCount + " ページです。", null);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            StopMacro(null);
+            base.OnFormClosing(e);
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing) flashTimer.Dispose();
+            if (disposing)
+            {
+                flashTimer.Dispose();
+                macroTimer.Dispose();
+                escTimer.Dispose();
+            }
             base.Dispose(disposing);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // マクロの設定画面（押すキー、間隔、止まる条件）
+    // ---------------------------------------------------------------
+    class MacroDialog : Form
+    {
+        readonly Settings settings;
+        readonly float k;
+        readonly Button keyBtn;
+        readonly NumericUpDown numInterval, numCount;
+        readonly CheckBox chkCount, chkSame;
+        Keys key = Keys.Right;
+        bool capturing;
+
+        public bool StartRequested; // 「開始」で閉じたら true、「保存して閉じる」なら false
+
+        int S(float v) { return (int)Math.Round(v * k); }
+
+        public MacroDialog(Settings s, float dpi, Screen screen)
+        {
+            settings = s;
+            k = dpi / 96f;
+            try { key = (Keys)Enum.Parse(typeof(Keys), s.MacroKey, true); } catch { key = Keys.Right; }
+
+            AutoScaleMode = AutoScaleMode.None;
+            Font = new Font("Yu Gothic UI", 14f * k, FontStyle.Regular, GraphicsUnit.Pixel);
+            Text = "マクロの設定";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            ClientSize = new Size(S(430), S(346));
+            Rectangle wa = screen.WorkingArea;
+            Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2);
+
+            Label l1 = new Label();
+            l1.AutoSize = true;
+            l1.Text = "押すキー";
+            l1.Location = new Point(S(18), S(22));
+
+            keyBtn = new Button();
+            keyBtn.Bounds = new Rectangle(S(170), S(16), S(240), S(34));
+            keyBtn.Text = KeyName(key);
+            keyBtn.Click += delegate
+            {
+                capturing = true;
+                keyBtn.Text = "使いたいキーを押してください";
+            };
+
+            Label l2 = new Label();
+            l2.AutoSize = true;
+            l2.Text = "間隔（秒）";
+            l2.Location = new Point(S(18), S(68));
+
+            numInterval = new NumericUpDown();
+            numInterval.Bounds = new Rectangle(S(170), S(64), S(100), S(30));
+            numInterval.DecimalPlaces = 1;
+            numInterval.Increment = 0.1M;
+            numInterval.Minimum = 0.2M;
+            numInterval.Maximum = 10M;
+            decimal iv = (decimal)Math.Round(s.MacroInterval, 1);
+            if (iv < 0.2M) iv = 0.2M;
+            if (iv > 10M) iv = 10M;
+            numInterval.Value = iv;
+
+            chkCount = new CheckBox();
+            chkCount.AutoSize = true;
+            chkCount.Text = "回数を指定する";
+            chkCount.Location = new Point(S(18), S(110));
+            chkCount.Checked = s.MacroUseCount;
+
+            numCount = new NumericUpDown();
+            numCount.Bounds = new Rectangle(S(170), S(108), S(100), S(30));
+            numCount.Minimum = 1;
+            numCount.Maximum = 9999;
+            int cnt = s.MacroCount;
+            if (cnt < 1) cnt = 1;
+            if (cnt > 9999) cnt = 9999;
+            numCount.Value = cnt;
+            numCount.Enabled = chkCount.Checked;
+            chkCount.CheckedChanged += delegate { numCount.Enabled = chkCount.Checked; };
+
+            Label l3 = new Label();
+            l3.AutoSize = true;
+            l3.Text = "回";
+            l3.Location = new Point(S(278), S(112));
+
+            chkSame = new CheckBox();
+            chkSame.AutoSize = true;
+            chkSame.Text = "画面が変わらなくなったら止める";
+            chkSame.Location = new Point(S(18), S(152));
+            chkSame.Checked = s.MacroStopSame;
+
+            Label note = new Label();
+            note.AutoSize = false;
+            note.Font = new Font("Yu Gothic UI", 12.5f * k, FontStyle.Regular, GraphicsUnit.Pixel);
+            note.ForeColor = Color.FromArgb(70, 70, 70);
+            note.Bounds = new Rectangle(S(18), S(192), S(396), S(92));
+            note.Text = "「PDF化 → キーを押す → 待つ」をくり返します。\n"
+                + "「開始」を押すと、設定を保存して 3 秒後に始まります。その間に、キーを送りたいアプリをクリックしておいてください。\n"
+                + "途中で止めるときは Esc を押します。";
+
+            Button ok = new Button();
+            ok.Text = "開始";
+            ok.Bounds = new Rectangle(S(66), S(296), S(92), S(36));
+            ok.Click += delegate
+            {
+                Apply();
+                StartRequested = true;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            // 設定だけ覚えさせて、マクロは始めずに閉じる
+            Button save = new Button();
+            save.Text = "保存して閉じる";
+            save.Bounds = new Rectangle(S(166), S(296), S(136), S(36));
+            save.Click += delegate
+            {
+                Apply();
+                StartRequested = false;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            Button cancel = new Button();
+            cancel.Text = "キャンセル";
+            cancel.Bounds = new Rectangle(S(310), S(296), S(104), S(36));
+            cancel.Click += delegate
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+
+            Controls.Add(l1); Controls.Add(keyBtn);
+            Controls.Add(l2); Controls.Add(numInterval);
+            Controls.Add(chkCount); Controls.Add(numCount); Controls.Add(l3);
+            Controls.Add(chkSame);
+            Controls.Add(note);
+            Controls.Add(ok); Controls.Add(save); Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        // 画面の内容を設定に書きもどす
+        void Apply()
+        {
+            settings.MacroKey = key.ToString();
+            settings.MacroInterval = (double)numInterval.Value;
+            settings.MacroUseCount = chkCount.Checked;
+            settings.MacroCount = (int)numCount.Value;
+            settings.MacroStopSame = chkSame.Checked;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Activate();
+            Native.SetForegroundWindow(Handle);
+        }
+
+        static string KeyName(Keys key)
+        {
+            switch (key)
+            {
+                case Keys.Right: return "→（右）";
+                case Keys.Left: return "←（左）";
+                case Keys.Up: return "↑（上）";
+                case Keys.Down: return "↓（下）";
+                case Keys.Next: return "PageDown";
+                case Keys.Prior: return "PageUp";
+                case Keys.Space: return "スペース";
+                case Keys.Return: return "Enter";
+                case Keys.Tab: return "Tab";
+                case Keys.Back: return "BackSpace";
+            }
+            return key.ToString();
+        }
+
+        // 「押すキー」を選んでいる間は、矢印や Enter もふくめて、押されたキーをそのまま受け取る
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (capturing)
+            {
+                Keys code = keyData & Keys.KeyCode;
+                if (code == Keys.None || code == Keys.ShiftKey || code == Keys.ControlKey || code == Keys.Menu
+                    || code == Keys.LWin || code == Keys.RWin) return true;
+                capturing = false;
+                if (code != Keys.Escape) key = code; // Esc は「止める」専用なので選べない
+                keyBtn.Text = KeyName(key);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
     }
 
@@ -719,6 +1225,21 @@ namespace RangePDF
                 t.Show();
             }
             catch { }
+        }
+
+        // お知らせが PDF にする範囲に重なっているときは、写り込まないよう先に消す
+        public static bool CloseIfOverlapping(Rectangle area)
+        {
+            try
+            {
+                if (current != null && current.Bounds.IntersectsWith(area))
+                {
+                    current.Close();
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         Toast(string title, string text, EventHandler click)
@@ -839,6 +1360,8 @@ namespace RangePDF
         readonly Icon trayIcon;
         FrameForm frame;
         bool selecting;
+
+        public Settings Settings { get { return settings; } }
 
         public App()
         {
@@ -1117,6 +1640,19 @@ namespace RangePDF
                     doc.AddPage(bmp, dpis[n]);
                     doc.Save(outPath); // 押すたびに全体を書き直す動きをそのまま再現
                 }
+            }
+            // 「画面が変わっていないか」の判定の確認
+            using (Bitmap a = new Bitmap(300, 200, PixelFormat.Format24bppRgb))
+            using (Bitmap b = new Bitmap(300, 200, PixelFormat.Format24bppRgb))
+            {
+                using (Graphics g = Graphics.FromImage(a)) g.Clear(Color.White);
+                using (Graphics g = Graphics.FromImage(b)) g.Clear(Color.White);
+                byte[] pa = FrameForm.Pixels(a);
+                if (!FrameForm.SameImage(pa, FrameForm.Pixels(b))) return 2;          // 同じ画面
+                for (int i = 0; i < 20; i++) b.SetPixel(10, 10 + i, Color.Black);    // 文字カーソルの点滅くらいの差
+                if (!FrameForm.SameImage(pa, FrameForm.Pixels(b))) return 3;
+                using (Graphics g = Graphics.FromImage(b)) g.FillRectangle(Brushes.Black, 50, 50, 80, 12); // 1 行ぶんの文字くらいの差
+                if (FrameForm.SameImage(pa, FrameForm.Pixels(b))) return 4;
             }
             return doc.PageCount == 3 ? 0 : 1;
         }
